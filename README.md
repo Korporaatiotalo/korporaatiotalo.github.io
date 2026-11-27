@@ -9,4 +9,6 @@
 
 Runtime toimii selaimen taustasäikeessä välilehden elinkaaren ajan. C++ on ajon tuottama lähdetiedosto, jonka voi kääntää esimerkiksi komennolla `c++ -std=c++17 -c korporaatiotalo.cpp`.
 
+Työpöytä avaa C++-lähdekoodin, runtimen ja tiedostot siirrettäviin ikkunoihin. Tabletilla samat näkymät avautuvat keskitettyinä dialogeina ja puhelimella alareunan dialogeina. Kaikki näkymät lukevat saman WASM-ajon tuloksen ja käyttävät samoja ladattavia tiedostoja.
+
 Kokeile paikallisesti komennolla `python3 -m http.server 8000` ja avaa [localhost:8000](http://localhost:8000).
