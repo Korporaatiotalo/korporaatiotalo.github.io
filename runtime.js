@@ -55,20 +55,12 @@ async function build() {
   return { source, writer, generator, lanes: results.length };
 }
 
-function listen(port) {
-  port.onmessage = async ({ data }) => {
-    if (data?.type !== "build") return;
-    buildInProgress ??= build().finally(() => { buildInProgress = undefined; });
-    try {
-      port.postMessage(await buildInProgress);
-    } catch (error) {
-      port.postMessage({ error: error.message });
-    }
-  };
-}
-
-if ("onconnect" in self) {
-  self.onconnect = ({ ports: [port] }) => listen(port);
-} else {
-  listen(self);
-}
+self.onmessage = async ({ data }) => {
+  if (data?.type !== "build") return;
+  buildInProgress ??= build().finally(() => { buildInProgress = undefined; });
+  try {
+    self.postMessage(await buildInProgress);
+  } catch (error) {
+    self.postMessage({ error: error.message });
+  }
+};

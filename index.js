@@ -29,7 +29,7 @@ const status = main.querySelector("#status");
 const downloads = main.querySelector("#downloads");
 const source = main.querySelector("#source");
 let activeRun;
-let connection;
+let runtime;
 
 function showDownload(label, filename, data, type) {
   const link = document.createElement("a");
@@ -44,25 +44,19 @@ function clearDownloads() {
   downloads.replaceChildren();
 }
 
-function connect(shared) {
-  const url = new URL("./runtime.js", import.meta.url);
-  const options = { type: "module", name: "korporaatiotalo" };
-  const runtime = shared ? new SharedWorker(url, options) : new Worker(url, options);
-  return { runtime, port: shared ? runtime.port : runtime, shared };
-}
-
-function requestBuild(shared) {
-  connection ??= connect(shared);
-  const { runtime, port } = connection;
+function requestBuild() {
+  runtime ??= new Worker(new URL("./runtime.js", import.meta.url), {
+    type: "module",
+    name: "korporaatiotalo",
+  });
 
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => fail(new Error("WASM-runtimen vastaus aikakatkaistiin.")), 20_000);
 
     function fail(error) {
       clearTimeout(timeout);
-      if (shared) port.close();
-      else runtime.terminate();
-      connection = undefined;
+      runtime.terminate();
+      runtime = undefined;
       reject(error);
     }
 
@@ -70,8 +64,8 @@ function requestBuild(shared) {
       event.preventDefault();
       fail(new Error(event.message || "WASM-runtimea ei voitu käynnistää."));
     };
-    port.onmessageerror = () => fail(new Error("WASM-runtimen vastausta ei voitu lukea."));
-    port.onmessage = ({ data }) => {
+    runtime.onmessageerror = () => fail(new Error("WASM-runtimen vastausta ei voitu lukea."));
+    runtime.onmessage = ({ data }) => {
       clearTimeout(timeout);
       if (data.error) {
         fail(new Error(data.error));
@@ -81,7 +75,7 @@ function requestBuild(shared) {
     };
 
     try {
-      port.postMessage({ type: "build" });
+      runtime.postMessage({ type: "build" });
     } catch (error) {
       fail(error);
     }
@@ -96,23 +90,13 @@ async function run() {
   source.textContent = "";
 
   try {
-    let result;
-    let mode = "oma Web Worker";
-    if (connection?.shared ?? typeof SharedWorker === "function") {
-      try {
-        result = await requestBuild(true);
-        mode = "jaettu Web Worker";
-      } catch (error) {
-        console.warn("Jaettu runtime ei käynnistynyt.", error);
-      }
-    }
-    result ??= await requestBuild(false);
+    const result = await requestBuild();
     source.textContent = result.source;
     source.parentElement.hidden = false;
     showDownload("Lataa C++", "korporaatiotalo.cpp", result.source, "text/x-c++src;charset=utf-8");
     showDownload("Lataa generaattori", "generator.wasm", result.generator, "application/wasm");
     showDownload("Lataa kirjoitin", "writer.wasm", result.writer, "application/wasm");
-    status.textContent = `C++ valmis · 2 linkitettyä WASM-moduulia · ${result.lanes} rinnakkaista säiettä · ${mode}`;
+    status.textContent = `C++ valmis · 2 linkitettyä WASM-moduulia · ${result.lanes} rinnakkaista säiettä · taustaruntime`;
   } catch (error) {
     status.textContent = `WASM-suoritus epäonnistui. ${error.message}`;
   } finally {
