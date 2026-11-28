@@ -181,6 +181,19 @@ const poolModuleSpecs = {
   },
 };
 
+const poolNames = Object.keys(poolModuleSpecs);
+const poolSize = poolNames.length;
+const poolTunnel = {
+  functions: [defineFunction("pair", 2, 1, [
+    // Unsigned range checks also reject negative IDs. A worker has no link to itself.
+    ...get(0), ...constant(poolSize), 0x4f, ...get(1), ...constant(poolSize), 0x4f, 0x72,
+    ...get(0), ...get(1), 0x46, 0x72,
+    0x04, 0x40, ...invalidSlot, 0x0f, 0x0b,
+    ...args(0, 1), ...args(0, 1), 0x48, 0x1b, ...constant(poolSize), 0x6c,
+    ...args(1, 0), ...args(0, 1), 0x48, 0x1b, 0x6a,
+  ])],
+};
+
 const desktopMinWidth = 1024;
 const tabletMinWidth = 600;
 // All coordinates are CSS pixels. A frame is [mode, x, y, width, height].
@@ -233,6 +246,7 @@ const moduleSpecs = {
     functions: [defineFunction("layout", 2, 5, [...args(0, 1), ...call(0)])],
   },
   ...poolModuleSpecs,
+  pooltunnel: poolTunnel,
   index: {
     imports: [
       ["entry", "start", 0, 0],
@@ -366,16 +380,56 @@ function instantiateModules(compiled) {
 
 function servePoolWorker() {
   let operations;
+  let ownId;
+  let pair;
+  const peers = new Map();
+
+  function reply(message, respond) {
+    const { id, operation, args } = message;
+    try {
+      if (!Object.hasOwn(operations, operation) || !Array.isArray(args)) {
+        throw new Error("Tuntematon poolitoiminto.");
+      }
+      respond({ id, result: operations[operation](...args) });
+    } catch (error) {
+      respond({ id, error: error.message });
+    }
+  }
+
   self.onmessage = ({ data }) => {
-    const { id, init, operation, args } = data;
+    const { id, init, peer } = data;
     try {
       if (init) {
-        operations = instantiateModules(init.modules)[init.name];
+        const linked = instantiateModules(init.modules);
+        operations = linked[init.name];
+        ownId = init.workerId;
+        pair = linked.pooltunnel.pair;
+        for (const [peerId, port] of init.ports) {
+          const link = pair(ownId, peerId);
+          if (link < 0 || peers.has(link)) throw new Error("Virheellinen poolitunnelin kytkentä.");
+          peers.set(link, port);
+          port.onmessage = ({ data: message }) => {
+            if (message.link !== link) return;
+            if (message.reply) {
+              const { id, result, error } = message;
+              self.postMessage({ id, result, error });
+            } else {
+              reply(message, result => port.postMessage({ ...result, link, reply: true }));
+            }
+          };
+        }
+        if (peers.size !== poolSize - 1) throw new Error("Poolitunnelista puuttuu yhteyksiä.");
         self.postMessage({ id });
         return;
       }
-      const result = operations[operation](...args);
-      self.postMessage({ id, result });
+      if (peer !== undefined) {
+        const link = pair(ownId, peer);
+        const port = peers.get(link);
+        if (!port) throw new Error("Poolitunnelin kohde on virheellinen.");
+        port.postMessage({ ...data, link });
+        return;
+      }
+      reply(data, result => self.postMessage(result));
     } catch (error) {
       self.postMessage({ id, error: error.message });
     }
@@ -394,12 +448,12 @@ function startPoolWorkers(compiled, onFailure) {
     requests.clear();
   }
 
-  function send(worker, message) {
+  function send(worker, message, transfer = []) {
     return new Promise((resolve, reject) => {
       const id = nextId++;
       requests.set(id, { worker, resolve, reject });
       try {
-        worker.postMessage({ id, ...message });
+        worker.postMessage({ id, ...message }, transfer);
       } catch (error) {
         requests.delete(id);
         reject(error);
@@ -413,10 +467,27 @@ function startPoolWorkers(compiled, onFailure) {
     return send(worker, { operation, args });
   }
 
+  function cross(source, target, operation, ...args) {
+    const worker = workers.get(source);
+    const peer = poolNames.indexOf(target);
+    if (!worker || peer < 0) return Promise.reject(new Error("Poolitunnelin osoite on virheellinen."));
+    return send(worker, { peer, operation, args });
+  }
+
+  let linkCount = 0;
   const ready = (async () => {
     const tasks = [];
+    const ports = poolNames.map(() => []);
     try {
-      for (const name of Object.keys(poolModuleSpecs)) {
+      for (let source = 0; source < poolSize; source++) {
+        for (let target = source + 1; target < poolSize; target++) {
+          const { port1, port2 } = new MessageChannel();
+          ports[source].push([target, port1]);
+          ports[target].push([source, port2]);
+          linkCount++;
+        }
+      }
+      for (const [workerId, name] of poolNames.entries()) {
         const worker = new Worker(import.meta.url, { type: "module", name });
         workers.set(name, worker);
         worker.onmessage = ({ data: { id, result, error } }) => {
@@ -432,35 +503,221 @@ function startPoolWorkers(compiled, onFailure) {
           onFailure(new Error(event.message || `Poolisäie ${name} pysähtyi.`));
         };
         worker.onmessageerror = () => onFailure(new Error(`Poolisäikeen ${name} viestiä ei voitu lukea.`));
-        tasks.push(send(worker, { init: { name, modules: dependenciesFor(name, compiled) } }));
+        const modules = { ...dependenciesFor(name, compiled), pooltunnel: compiled.pooltunnel };
+        tasks.push(send(worker, { init: { name, workerId, modules, ports: ports[workerId] } },
+          ports[workerId].map(([, port]) => port)));
       }
+      await Promise.all(tasks);
     } catch (error) {
-      // A constructor can fail after earlier workers have already started.
       close(error);
+      for (const endpoints of ports) for (const [, port] of endpoints) port.close();
       await Promise.allSettled(tasks);
       throw error;
     }
-    await Promise.all(tasks);
   })();
 
   return {
     ready,
     close,
     run,
+    cross,
+    linkCount,
     async nextPoolRoute(source) {
       if (!await run("pooladapter", "valid", source)) return [-1, -1, -1, -1];
-      const target = await run("poolcontroller", "take");
-      return run("poolroute", "describe", source, target);
+      const target = await cross("pooladapter", "poolcontroller", "take");
+      return cross("poolcontroller", "poolroute", "describe", source, target);
     },
     poolHop(source, target) {
-      return run("poolpath", "hop", source, target);
+      return cross("poolroute", "poolpath", "hop", source, target);
+    },
+  };
+}
+
+function poolStatus(pool) {
+  return `${poolSize} säiettä · ${pool.linkCount} yhteyttä`;
+}
+
+function createWorkspace() {
+  const style = document.createElement("style");
+  style.textContent = `
+    :root{color-scheme:dark;font:16px system-ui,sans-serif;background:#11141c;color:#edf0ff}
+    *{box-sizing:border-box}
+    body{margin:0;min-height:100dvh}
+    .wallpaper{position:fixed;inset:0;width:100%;height:100%;pointer-events:none}
+    .masthead{position:fixed;top:clamp(12px,3vh,26px);left:clamp(16px,4vw,44px);display:flex;align-items:center;gap:10px;font-weight:650;font-size:14px}
+    .masthead svg{width:25px;height:25px;color:#afbbff}
+    .frame{position:fixed;inset:auto auto auto auto;margin:0;max-width:none;max-height:none;padding:0;overflow:auto;border:1px solid #30384f;border-radius:20px;background:#191e2c;color:inherit;box-shadow:0 18px 70px #070911b0}
+    .frame:not([style]){left:5vw;top:12vh;width:90vw;max-height:80vh}
+    .frame.mobile{border-radius:22px 22px 0 0}
+    .frame.mobile::before{content:"";display:block;width:36px;height:4px;border-radius:4px;background:#606984;margin:8px auto 0}
+    .content{padding:clamp(16px,3.5vw,36px);display:grid;gap:clamp(14px,2vw,24px)}
+    .intro{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 18px}
+    h1{margin:0;font-size:clamp(25px,4.5vw,42px);line-height:1.08;letter-spacing:-.045em}
+    .status{margin:0;color:#aab4d5;font-size:14px}
+    .workspace{display:grid;gap:20px;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);align-items:center}
+    .map{margin:0;background:#121724;border:1px solid #2e374f;border-radius:16px;min-width:0}
+    .map svg{display:block;width:100%;height:clamp(150px,32vh,280px)}
+    .map .lattice{stroke:#394465;stroke-width:2;fill:none}
+    .map .route{stroke:#9db0ff;stroke-width:4;stroke-linecap:round;stroke-linejoin:round;fill:none}
+    .map circle{fill:#222c43;stroke:#657295;stroke-width:1.5}
+    .map circle.source{stroke:#e0e5ff;stroke-width:3}
+    .map circle.target{fill:#aabaff;stroke:#cfd8ff}
+    .map text{fill:#eff1ff;font:650 15px system-ui,sans-serif;text-anchor:middle;dominant-baseline:central}
+    .map .target+text{fill:#161d30}
+    .fields{display:grid;gap:14px}
+    form{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:8px;margin:0}
+    label{display:grid;gap:5px;font-size:13px;color:#c1c9e1}
+    select,button{font:inherit;border-radius:9px;min-height:42px;padding:7px 10px}
+    select{width:100%;background:#222940;border:1px solid #475476;color:#edf0ff}
+    button{border:0;background:#aebcff;color:#171e32;font-weight:650;cursor:pointer}
+    button:disabled,select:disabled{opacity:.55;cursor:default}
+    button:focus-visible,select:focus-visible{outline:2px solid #ebedff;outline-offset:3px}
+    dl{margin:0;display:grid;gap:1px;border:1px solid #323c57;border-radius:12px;overflow:hidden;background:#323c57}
+    dl div{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 11px;background:#202638}
+    dt{font-size:13px;color:#c1c9e1} dd{margin:0;font-weight:650}
+    @media(max-width:760px){.workspace{grid-template-columns:1fr;gap:12px}.map svg{height:clamp(116px,23vh,190px)}}
+  `;
+  document.head.append(style);
+
+  const template = document.createElement("template");
+  template.innerHTML = `
+    <svg class="wallpaper" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+      <defs><pattern id="wall-grid" width="48" height="48" patternUnits="userSpaceOnUse"><path d="M48 0H0V48" stroke="#22283b" fill="none"/></pattern></defs>
+      <path fill="url(#wall-grid)" d="M0 0H1440V900H0z"/>
+      <g fill="none" stroke="#303955" stroke-width="1.5"><path d="M-50 810L440 320H685L1230-225"/><path d="M-90 900L490 320M1010 1040l510-510"/><circle cx="1280" cy="690" r="210"/><circle cx="1280" cy="690" r="175"/><circle cx="1280" cy="690" r="140"/></g>
+    </svg>
+    <header class="masthead">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10"/></svg>
+      Korporaatiotalo
+    </header>
+    <section class="frame" aria-labelledby="route-title"></section>
+    <dialog class="frame" aria-labelledby="route-title"></dialog>
+    <main class="content">
+      <div class="intro"><h1 id="route-title">Poolireititys</h1><p class="status" role="status">Pooli käynnistyy…</p></div>
+      <div class="workspace">
+        <figure class="map" aria-label="Reitti poolin neljän paikan ruudukossa">
+          <svg viewBox="0 0 240 170" aria-hidden="true">
+            <path class="lattice" d="M65 42H175V128H65z"/>
+            <polyline class="route" points="" />
+            <g><circle cx="65" cy="42" r="17"/><text x="65" y="42">0</text></g>
+            <g><circle cx="175" cy="42" r="17"/><text x="175" y="42">1</text></g>
+            <g><circle cx="65" cy="128" r="17"/><text x="65" y="128">2</text></g>
+            <g><circle cx="175" cy="128" r="17"/><text x="175" y="128">3</text></g>
+          </svg>
+        </figure>
+        <div class="fields">
+          <form>
+            <label>Lähtöpaikka<select disabled><option>0</option><option>1</option><option>2</option><option>3</option></select></label>
+            <button disabled>Laske reitti</button>
+          </form>
+          <dl aria-live="polite">
+            <div><dt>Kohde</dt><dd data-result="target">–</dd></div>
+            <div><dt>Seuraava paikka</dt><dd data-result="next">–</dd></div>
+            <div><dt>Kohteen koordinaatit</dt><dd data-result="coordinates">–</dd></div>
+          </dl>
+        </div>
+      </div>
+    </main>
+  `;
+
+  const desktop = template.content.querySelector("section");
+  const dialog = template.content.querySelector("dialog");
+  const content = template.content.querySelector("main");
+  const status = content.querySelector(".status");
+  const form = content.querySelector("form");
+  const source = form.querySelector("select");
+  const button = form.querySelector("button");
+  const cells = [...content.querySelectorAll("circle")];
+  const result = [...content.querySelectorAll("dd")];
+  const route = content.querySelector(".route");
+  let activeFrame;
+  let isReady = false;
+  let busy = false;
+
+  function setControls() {
+    source.disabled = button.disabled = !isReady || busy;
+  }
+
+  function showRoute(values, path = []) {
+    const [target, next, column, row] = values ?? [];
+    const entries = values ? [target, next, `(${column}, ${row})`] : ["–", "–", "–"];
+    result.forEach((element, index) => { element.textContent = entries[index]; });
+    cells.forEach((cell, index) => {
+      cell.classList.toggle("source", index === Number(source.value));
+      cell.classList.toggle("target", index === target);
+    });
+    route.setAttribute("points", path.map(slot => `${cells[slot].getAttribute("cx")},${cells[slot].getAttribute("cy")}`).join(" "));
+  }
+
+  function layout([mode, x, y, width, height]) {
+    const frame = mode === 1 ? desktop : dialog;
+    if (frame !== activeFrame) {
+      const focus = document.activeElement;
+      activeFrame = frame;
+      frame.append(content);
+      desktop.hidden = frame !== desktop;
+      if (frame === dialog) {
+        if (!dialog.open) dialog.show();
+      } else if (dialog.open) dialog.close();
+      if (content.contains(focus)) focus.focus({ preventScroll: true });
+    }
+    frame.classList.toggle("mobile", mode === 3);
+    Object.assign(frame.style, {
+      left: `${x}px`, top: `${y}px`, width: `${width}px`, height: `${height}px`,
+    });
+  }
+
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    const current = session;
+    if (!isReady || busy || !current?.pool) return;
+    const { pool } = current;
+    busy = true;
+    setControls();
+    try {
+      const from = Number(source.value);
+      const values = await pool.nextPoolRoute(from);
+      const [target, next] = values;
+      const path = [from];
+      if (target !== from) path.push(next);
+      while (path.at(-1) !== target && path.length < poolSlots) {
+        path.push(await pool.poolHop(path.at(-1), target));
+      }
+      if (session === current) {
+        showRoute(values, path);
+        status.textContent = poolStatus(pool);
+      }
+    } catch {
+      if (session === current) status.textContent = "Reitin laskenta epäonnistui.";
+    } finally {
+      if (session === current) {
+        busy = false;
+        setControls();
+      }
+    }
+  });
+  source.addEventListener("change", () => showRoute());
+
+  desktop.append(content);
+  activeFrame = desktop;
+  document.body.append(template.content);
+  showRoute();
+  return {
+    layout,
+    setState(message, ready = false) {
+      status.textContent = message;
+      isReady = ready;
+      busy = false;
+      setControls();
+      if (!ready) showRoute();
     },
   };
 }
 
 let session;
+let view;
 
-function closeSession(reason = new Error("Istunto päättyi.")) {
+function closeSession(reason = new Error("Istunto päättyi."), status = "Istunto päättyi.") {
   if (!session) return;
 
   clearTimeout(session.timeout);
@@ -468,6 +725,7 @@ function closeSession(reason = new Error("Istunto päättyi.")) {
   session.pool?.close(reason);
   session.runtime?.clear();
   session = undefined;
+  view.setState(status);
 }
 
 function updateViewport() {
@@ -477,7 +735,10 @@ function updateViewport() {
     return;
   }
   const { clientWidth, clientHeight } = document.documentElement;
-  session.runtime?.update(clientWidth, clientHeight);
+  if (session.runtime) {
+    session.runtime.update(clientWidth, clientHeight);
+    view.layout(session.runtime.layout());
+  }
 }
 
 async function startSession() {
@@ -486,6 +747,7 @@ async function startSession() {
   const expiresAt = Date.now() + sessionLifetime;
   const pending = { expiresAt, timeout: setTimeout(closeSession, sessionLifetime) };
   session = pending;
+  view.setState("Pooli käynnistyy…");
 
   try {
     const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
@@ -494,7 +756,7 @@ async function startSession() {
     if (session !== pending) return;
     const handleWorkerFailure = error => {
       if (session !== pending) return;
-      closeSession(error);
+      closeSession(error, "Pooliyhteys keskeytyi.");
       console.error("WASM-poolin säie pysähtyi.", error);
     };
     pending.pool = startPoolWorkers(loaded.compiled, handleWorkerFailure);
@@ -512,9 +774,10 @@ async function startSession() {
     runtime.start();
     Object.assign(pending, { chain, runtime });
     updateViewport();
+    view.setState(poolStatus(pending.pool), true);
   } catch (error) {
     if (session === pending) {
-      closeSession(error);
+      closeSession(error, "Poolin käynnistys epäonnistui.");
       console.error("WASM-istunnon käynnistys epäonnistui.", error);
     }
   }
@@ -523,6 +786,7 @@ async function startSession() {
 if (typeof document === "undefined") {
   servePoolWorker();
 } else {
+  view = createWorkspace();
   addEventListener("resize", updateViewport);
   addEventListener("pagehide", () => closeSession());
   addEventListener("pageshow", event => {
