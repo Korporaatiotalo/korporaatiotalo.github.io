@@ -35,35 +35,108 @@ function buildIndexWasm() {
   );
 }
 
+const genesisHash = new Uint8Array(32);
+
+function blockHeader(index, previousHash) {
+  // A fresh key is used for each chain. The block index gives each block a unique 96-bit IV.
+  const iv = new Uint8Array(12);
+  new DataView(iv.buffer).setUint32(8, index);
+  const header = new Uint8Array(iv.length + previousHash.length);
+  header.set(iv);
+  header.set(previousHash, iv.length);
+  return { header, algorithm: { name: "AES-GCM", iv, additionalData: header } };
+}
+
+async function hashBlock(header, ciphertext) {
+  const bytes = new Uint8Array(header.length + ciphertext.length);
+  bytes.set(header);
+  bytes.set(ciphertext, header.length);
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+}
+
+async function sealBlock(key, index, previousHash, plaintext) {
+  const { header, algorithm } = blockHeader(index, previousHash);
+  try {
+    const ciphertext = new Uint8Array(await crypto.subtle.encrypt(algorithm, key, plaintext));
+    return { ciphertext, hash: await hashBlock(header, ciphertext) };
+  } finally {
+    plaintext.fill(0);
+  }
+}
+
+async function openBlock(key, index, previousHash, block) {
+  const { header, algorithm } = blockHeader(index, previousHash);
+  const hash = await hashBlock(header, block.ciphertext);
+  if (hash.length !== block.hash.length || !hash.every((byte, i) => byte === block.hash[i])) {
+    throw new Error("Istunnon lohkoketjun eheystarkistus epäonnistui.");
+  }
+  return new Uint8Array(await crypto.subtle.decrypt(algorithm, key, block.ciphertext));
+}
+
+async function buildChain(key, expiresAt) {
+  const runtime = await sealBlock(key, 0, genesisHash, buildIndexWasm());
+  const environment = new Uint8Array(8);
+  new DataView(environment.buffer).setFloat64(0, expiresAt);
+  const manifest = await sealBlock(key, 1, runtime.hash, environment);
+  return [runtime, manifest];
+}
+
+async function loadChain(key, [runtime, environment]) {
+  const environmentBytes = await openBlock(key, 1, runtime.hash, environment);
+  const expiresAt = new DataView(environmentBytes.buffer).getFloat64(0);
+  environmentBytes.fill(0);
+
+  const runtimeBytes = await openBlock(key, 0, genesisHash, runtime);
+  try {
+    const module = new WebAssembly.Module(runtimeBytes);
+    return { instance: new WebAssembly.Instance(module), expiresAt };
+  } finally {
+    runtimeBytes.fill(0);
+  }
+}
+
 let session;
 
 function closeSession() {
   if (!session) return;
 
   clearTimeout(session.timeout);
-  session.instance.exports.clear();
+  session.instance?.exports.clear();
   session = undefined;
 }
 
-function startSession() {
+async function startSession() {
   if (session) return;
 
-  const indexWasm = new WebAssembly.Module(buildIndexWasm());
-  const instance = new WebAssembly.Instance(indexWasm);
-  instance.exports.start();
-  session = {
-    instance,
-    expiresAt: Date.now() + sessionLifetime,
-    timeout: setTimeout(closeSession, sessionLifetime),
-  };
+  const expiresAt = Date.now() + sessionLifetime;
+  const pending = { expiresAt, timeout: setTimeout(closeSession, sessionLifetime) };
+  session = pending;
+
+  try {
+    const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+    const chain = await buildChain(key, expiresAt);
+    const loaded = await loadChain(key, chain);
+    if (session !== pending) return;
+    if (loaded.expiresAt <= Date.now()) {
+      closeSession();
+      return;
+    }
+    loaded.instance.exports.start();
+    Object.assign(pending, { chain, instance: loaded.instance });
+  } catch (error) {
+    if (session === pending) {
+      closeSession();
+      console.error("WASM-istunnon käynnistys epäonnistui.", error);
+    }
+  }
 }
 
 addEventListener("pagehide", closeSession);
 addEventListener("pageshow", event => {
-  if (event.persisted) startSession();
+  if (event.persisted) void startSession();
 });
 document.addEventListener("visibilitychange", () => {
   if (session && Date.now() >= session.expiresAt) closeSession();
 });
 
-startSession();
+void startSession();
