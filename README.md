@@ -31,4 +31,8 @@ Poolissa on neljä loogista paikkaa 2 × 2 -ruudukossa. Vuorottelujärjestys on 
 | `poollane.wasm`, `poolcontroller.wasm` | Etenevät vuorottelussa ja säilyttävät seuraavan paikan WASM-muistissa. |
 | `poolroute.wasm` | Yhdistää vuorottelun, reittiaskeleen ja kohteen koordinaatit. |
 
-`index.wasm`:n `nextPoolRoute(lähtöpaikka)` palauttaa `[kohde, seuraava paikka, kohdesarake, kohderivi]`. `poolHop(lähtöpaikka, kohde)` palauttaa seuraavan paikan olemassa olevalla reitillä. Virheellinen paikkatunnus palauttaa `-1` jokaisessa tuloskentässä ja jättää vuoron ennalleen. Pooli toimii selaimen istunnossa. Paikat ovat loogisia, ja reitit kuvaavat ruudukon askelia.
+Kullakin 11 poolimoduulilla on oma Web Worker istunnon ajaksi. Työt lähetetään työntekijöille viesteinä, ja eri työntekijöille osoitetut kutsut voivat edetä rinnakkain. Kukin työntekijä linkittää tarvitsemansa WASM-riippuvuudet paikallisesti. `poolcontroller` säilyttää ainoan vuorotteluosoittimen omassa WASM-muistissaan ja käsittelee vuoropyynnöt järjestyksessä.
+
+Poolin asynkroninen `nextPoolRoute(lähtöpaikka)` palauttaa `[kohde, seuraava paikka, kohdesarake, kohderivi]`. `poolHop(lähtöpaikka, kohde)` palauttaa seuraavan paikan olemassa olevalla reitillä. Virheellinen paikkatunnus palauttaa `-1` jokaisessa tuloskentässä ja jättää vuoron ennalleen. Pooli toimii selaimen istunnossa. Paikat ovat loogisia, ja reitit kuvaavat ruudukon askelia.
+
+Työntekijät käynnistyvät istunnon alussa ja odottavat viestejä työpyyntöjen välillä. Istunnon päättyessä käynnistin lopettaa kaikki poolityöntekijät ja hylkää keskeneräiset pyynnöt. Käynnistin ladataan työntekijöihin samasta `index.js`-osoitteesta.

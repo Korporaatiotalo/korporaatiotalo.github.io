@@ -172,17 +172,12 @@ const poolModuleSpecs = {
   },
   poolroute: {
     imports: [
-      ["pooladapter", "valid", 1, 1],
-      ["poolcontroller", "take", 0, 1],
       ["poolpath", "hop", 2, 1],
       ["poolgrid", "position", 1, 2],
     ],
-    functions: [defineFunction("next", 1, 4, [
-      ...get(0), ...call(0), 0x45, 0x04, 0x40,
-      ...invalidSlot, ...invalidSlot, ...invalidSlot, ...invalidSlot, 0x0f, 0x0b,
-      ...call(1), ...set(1),
-      ...get(1), ...args(0, 1), ...call(2), ...get(1), ...call(3),
-    ], 1)],
+    functions: [defineFunction("describe", 2, 4, [
+      ...get(1), ...args(0, 1), ...call(0), ...get(1), ...call(1),
+    ])],
   },
 };
 
@@ -248,8 +243,6 @@ const moduleSpecs = {
       ["tablet", "layout", 2, 5],
       ["mobile", "layout", 2, 5],
       ["passthrough", "forward", 5, 5],
-      ["poolroute", "next", 1, 4],
-      ["poolpath", "hop", 2, 1],
     ],
     memoryFrom: "entry",
     functions: [
@@ -271,8 +264,6 @@ const moduleSpecs = {
         ]),
       ], 6),
       defineFunction("layout", 0, 5, [4, 8, 12, 16, 20].flatMap(address => [...constant(address), ...load32])),
-      defineFunction("nextPoolRoute", 1, 4, [...get(0), ...call(8)]),
-      defineFunction("poolHop", 2, 1, [...args(0, 1), ...call(9)]),
     ],
   },
 };
@@ -333,14 +324,13 @@ async function loadChain(key, chain) {
   const names = Object.keys(moduleSpecs);
   if (chain.length !== names.length + 1) throw new Error("Istunnon lohkoketju on puutteellinen.");
 
-  const modules = {};
+  const compiled = Object.create(null);
   let previousHash = genesisHash;
   for (const [index, name] of names.entries()) {
     const block = chain[index];
     const bytes = await openBlock(key, index, previousHash, block);
     try {
-      const module = new WebAssembly.Module(bytes);
-      modules[name] = new WebAssembly.Instance(module, modules).exports;
+      compiled[name] = new WebAssembly.Module(bytes);
     } finally {
       bytes.fill(0);
     }
@@ -350,15 +340,132 @@ async function loadChain(key, chain) {
   const environment = await openBlock(key, names.length, previousHash, chain[names.length]);
   const expiresAt = new DataView(environment.buffer).getFloat64(0);
   environment.fill(0);
-  return { runtime: modules.index, expiresAt };
+  return { compiled, expiresAt };
+}
+
+function dependenciesFor(name, compiled) {
+  const dependencies = Object.create(null);
+  function visit(moduleName) {
+    if (dependencies[moduleName]) return;
+
+    const module = compiled[moduleName];
+    for (const dependency of WebAssembly.Module.imports(module)) visit(dependency.module);
+    dependencies[moduleName] = module;
+  }
+  visit(name);
+  return dependencies;
+}
+
+function instantiateModules(compiled) {
+  const linked = Object.create(null);
+  for (const [name, module] of Object.entries(compiled)) {
+    linked[name] = new WebAssembly.Instance(module, linked).exports;
+  }
+  return linked;
+}
+
+function servePoolWorker() {
+  let operations;
+  self.onmessage = ({ data }) => {
+    const { id, init, operation, args } = data;
+    try {
+      if (init) {
+        operations = instantiateModules(init.modules)[init.name];
+        self.postMessage({ id });
+        return;
+      }
+      const result = operations[operation](...args);
+      self.postMessage({ id, result });
+    } catch (error) {
+      self.postMessage({ id, error: error.message });
+    }
+  };
+}
+
+function startPoolWorkers(compiled, onFailure) {
+  const workers = new Map();
+  const requests = new Map();
+  let nextId = 0;
+
+  function close(reason) {
+    for (const worker of workers.values()) worker.terminate();
+    workers.clear();
+    for (const { reject } of requests.values()) reject(reason);
+    requests.clear();
+  }
+
+  function send(worker, message) {
+    return new Promise((resolve, reject) => {
+      const id = nextId++;
+      requests.set(id, { worker, resolve, reject });
+      try {
+        worker.postMessage({ id, ...message });
+      } catch (error) {
+        requests.delete(id);
+        reject(error);
+      }
+    });
+  }
+
+  function run(name, operation, ...args) {
+    const worker = workers.get(name);
+    if (!worker) return Promise.reject(new Error(`Poolisäie ${name} ei ole käytössä.`));
+    return send(worker, { operation, args });
+  }
+
+  const ready = (async () => {
+    const tasks = [];
+    try {
+      for (const name of Object.keys(poolModuleSpecs)) {
+        const worker = new Worker(import.meta.url, { type: "module", name });
+        workers.set(name, worker);
+        worker.onmessage = ({ data: { id, result, error } }) => {
+          const request = requests.get(id);
+          if (request?.worker !== worker) return;
+
+          requests.delete(id);
+          if (error !== undefined) request.reject(new Error(error));
+          else request.resolve(result);
+        };
+        worker.onerror = event => {
+          event.preventDefault();
+          onFailure(new Error(event.message || `Poolisäie ${name} pysähtyi.`));
+        };
+        worker.onmessageerror = () => onFailure(new Error(`Poolisäikeen ${name} viestiä ei voitu lukea.`));
+        tasks.push(send(worker, { init: { name, modules: dependenciesFor(name, compiled) } }));
+      }
+    } catch (error) {
+      // A constructor can fail after earlier workers have already started.
+      close(error);
+      await Promise.allSettled(tasks);
+      throw error;
+    }
+    await Promise.all(tasks);
+  })();
+
+  return {
+    ready,
+    close,
+    run,
+    async nextPoolRoute(source) {
+      if (!await run("pooladapter", "valid", source)) return [-1, -1, -1, -1];
+      const target = await run("poolcontroller", "take");
+      return run("poolroute", "describe", source, target);
+    },
+    poolHop(source, target) {
+      return run("poolpath", "hop", source, target);
+    },
+  };
 }
 
 let session;
 
-function closeSession() {
+function closeSession(reason = new Error("Istunto päättyi.")) {
   if (!session) return;
 
   clearTimeout(session.timeout);
+  clearTimeout(session.workerTimeout);
+  session.pool?.close(reason);
   session.runtime?.clear();
   session = undefined;
 }
@@ -385,28 +492,45 @@ async function startSession() {
     const chain = await buildChain(key, expiresAt);
     const loaded = await loadChain(key, chain);
     if (session !== pending) return;
+    const handleWorkerFailure = error => {
+      if (session !== pending) return;
+      closeSession(error);
+      console.error("WASM-poolin säie pysähtyi.", error);
+    };
+    pending.pool = startPoolWorkers(loaded.compiled, handleWorkerFailure);
+    pending.workerTimeout = setTimeout(() => {
+      handleWorkerFailure(new Error("Poolisäikeiden käynnistys aikakatkaistiin."));
+    }, 15_000);
+    await pending.pool.ready;
+    clearTimeout(pending.workerTimeout);
+    if (session !== pending) return;
     if (loaded.expiresAt <= Date.now()) {
       closeSession();
       return;
     }
-    loaded.runtime.start();
-    Object.assign(pending, { chain, runtime: loaded.runtime });
+    const { index: runtime } = instantiateModules(dependenciesFor("index", loaded.compiled));
+    runtime.start();
+    Object.assign(pending, { chain, runtime });
     updateViewport();
   } catch (error) {
     if (session === pending) {
-      closeSession();
+      closeSession(error);
       console.error("WASM-istunnon käynnistys epäonnistui.", error);
     }
   }
 }
 
-addEventListener("resize", updateViewport);
-addEventListener("pagehide", closeSession);
-addEventListener("pageshow", event => {
-  if (event.persisted) void startSession();
-});
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") updateViewport();
-});
+if (typeof document === "undefined") {
+  servePoolWorker();
+} else {
+  addEventListener("resize", updateViewport);
+  addEventListener("pagehide", () => closeSession());
+  addEventListener("pageshow", event => {
+    if (event.persisted) void startSession();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") updateViewport();
+  });
 
-void startSession();
+  void startSession();
+}
