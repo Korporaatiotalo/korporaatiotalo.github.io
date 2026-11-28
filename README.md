@@ -1,6 +1,6 @@
 # Korporaatiotalo
 
-[GitHub Pages -sivu](https://korporaatiotalo.github.io/) lataa `index.html`:stä ainoastaan `index.js`:n. Käynnistin rakentaa yksitoista nimettyä WASM-binaaria selaimen muistissa ja linkittää niiden tuonnit toisten WASM-moduulien vienteihin.
+[GitHub Pages -sivu](https://korporaatiotalo.github.io/) lataa `index.html`:stä ainoastaan `index.js`:n. Käynnistin rakentaa 22 nimettyä WASM-binaaria selaimen muistissa ja linkittää niiden tuonnit toisten WASM-moduulien vienteihin.
 
 | WASM-moduuli | Tehtävä |
 | --- | --- |
@@ -17,3 +17,18 @@ Käynnistin välittää sivun koon WASMille istunnon alussa ja koon muuttuessa. 
 Kukin WASM-binaari ja istunnon päättymisaika tallennetaan omaan AES-256-GCM-salattuun lohkoonsa. Lohkot linkitetään SHA-256-tiivisteillä ja tarkistetaan ennen suoritusta. Käynnistin nollaa puretut tavupuskurit käytön jälkeen. Istunnon 64 KiB:n lineaarinen muisti nollataan viiden minuutin kuluttua tai sivulta poistuttaessa. Välimuistista palautetulle sivulle luodaan uusi istunto. Jos selain viivästyttää taustavälilehden ajastinta, päättymisaika tarkistetaan sivun aktivoituessa.
 
 Sovellus ei kirjoita istuntotietoja pysyvään tallennustilaan. Käyttöjärjestelmä ja selain hallitsevat muistinhallintaa ja staattisten käynnistystiedostojen HTTP-välimuistia.
+
+## Pooli
+
+Poolissa on neljä loogista paikkaa 2 × 2 -ruudukossa. Vuorottelujärjestys on 0 → 1 → 2 → 3 → 0. Reitti etenee yhden viereisen ruudun kerrallaan, ensin vaakasuunnassa ja sitten pystysuunnassa.
+
+| WASM-moduulit | Tehtävä |
+| --- | --- |
+| `poolchain.wasm`, `poolring.wasm` | Laskevat ketjun seuraavan paikan ja kiertävät lopusta alkuun. |
+| `poolgrid.wasm`, `poolmatrix.wasm` | Muuntavat paikkatunnuksen ruudukon koordinaateiksi ja takaisin. |
+| `poolmesh.wasm`, `poolbridge.wasm`, `poolpath.wasm` | Laskevat seuraavan askeleen paikallisessa ruudukossa. |
+| `pooladapter.wasm` | Tarkistaa paikkatunnukset. |
+| `poollane.wasm`, `poolcontroller.wasm` | Etenevät vuorottelussa ja säilyttävät seuraavan paikan WASM-muistissa. |
+| `poolroute.wasm` | Yhdistää vuorottelun, reittiaskeleen ja kohteen koordinaatit. |
+
+`index.wasm`:n `nextPoolRoute(lähtöpaikka)` palauttaa `[kohde, seuraava paikka, kohdesarake, kohderivi]`. `poolHop(lähtöpaikka, kohde)` palauttaa seuraavan paikan olemassa olevalla reitillä. Virheellinen paikkatunnus palauttaa `-1` jokaisessa tuloskentässä ja jättää vuoron ennalleen. Pooli toimii selaimen istunnossa. Paikat ovat loogisia, ja reitit kuvaavat ruudukon askelia.

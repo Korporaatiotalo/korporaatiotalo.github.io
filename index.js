@@ -93,6 +93,99 @@ function frame(label, mode, widthPercent, heightPercent, maxWidth, maxHeight, bo
   ], 2);
 }
 
+const poolColumns = 2;
+const poolSlots = 4;
+const poolCursorAddress = 24;
+const invalidSlot = constant(-1);
+
+function stepToward(current, target) {
+  return [
+    ...get(current), ...constant(1), ...invalidSlot,
+    ...get(current), ...get(target), 0x48, 0x1b, 0x6a, // Add one toward a greater target, otherwise subtract one.
+  ];
+}
+
+const poolModuleSpecs = {
+  pooladapter: {
+    functions: [defineFunction("valid", 1, 1, [...get(0), ...constant(poolSlots), 0x49])],
+  },
+  poolchain: {
+    functions: [defineFunction("next", 1, 1, [
+      ...get(0), ...constant(1), 0x6a, ...set(1),
+      ...get(1), ...invalidSlot, ...get(1), ...constant(poolSlots), 0x49, 0x1b,
+    ], 1)],
+  },
+  poolring: {
+    imports: [["poolchain", "next", 1, 1]],
+    functions: [defineFunction("next", 1, 1, [
+      ...get(0), ...call(0), ...set(1),
+      ...get(1), ...constant(0), ...get(1), ...constant(0), 0x4e, 0x1b,
+    ], 1)],
+  },
+  poolgrid: {
+    functions: [defineFunction("position", 1, 2, [
+      ...get(0), ...constant(poolColumns), 0x70,
+      ...get(0), ...constant(poolColumns), 0x6e,
+    ])],
+  },
+  poolmatrix: {
+    functions: [defineFunction("slot", 2, 1, [
+      ...get(1), ...constant(poolColumns), 0x6c, ...get(0), 0x6a,
+    ])],
+  },
+  poolmesh: {
+    imports: [["poolgrid", "position", 1, 2], ["poolmatrix", "slot", 2, 1]],
+    functions: [defineFunction("hop", 2, 1, [
+      ...get(0), ...get(1), 0x46, 0x04, 0x40, ...get(0), 0x0f, 0x0b,
+      ...get(0), ...call(0), ...set(3), ...set(2),
+      ...get(1), ...call(0), ...set(5), ...set(4),
+      // Advance one adjacent cell. Horizontal moves precede vertical moves.
+      ...get(2), ...get(4), 0x47, 0x04, 0x40,
+      ...stepToward(2, 4), ...get(3), ...call(1), 0x0f, 0x0b,
+      ...get(2), ...stepToward(3, 5), ...call(1),
+    ], 4)],
+  },
+  poolbridge: {
+    imports: [["poolmesh", "hop", 2, 1]],
+    functions: [defineFunction("hop", 2, 1, [...args(0, 1), ...call(0)])],
+  },
+  poolpath: {
+    imports: [["pooladapter", "valid", 1, 1], ["poolbridge", "hop", 2, 1]],
+    functions: [defineFunction("hop", 2, 1, [
+      ...get(0), ...call(0), ...get(1), ...call(0), 0x71, 0x45,
+      0x04, 0x40, ...invalidSlot, 0x0f, 0x0b,
+      ...args(0, 1), ...call(1),
+    ])],
+  },
+  poollane: {
+    imports: [["poolring", "next", 1, 1]],
+    functions: [defineFunction("advance", 1, 1, [...get(0), ...call(0)])],
+  },
+  poolcontroller: {
+    imports: [["poollane", "advance", 1, 1]],
+    memoryFrom: "entry",
+    functions: [defineFunction("take", 0, 1, [
+      ...constant(poolCursorAddress), ...load32, ...set(0),
+      ...constant(poolCursorAddress), ...get(0), ...call(0), ...store32,
+      ...get(0),
+    ], 1)],
+  },
+  poolroute: {
+    imports: [
+      ["pooladapter", "valid", 1, 1],
+      ["poolcontroller", "take", 0, 1],
+      ["poolpath", "hop", 2, 1],
+      ["poolgrid", "position", 1, 2],
+    ],
+    functions: [defineFunction("next", 1, 4, [
+      ...get(0), ...call(0), 0x45, 0x04, 0x40,
+      ...invalidSlot, ...invalidSlot, ...invalidSlot, ...invalidSlot, 0x0f, 0x0b,
+      ...call(1), ...set(1),
+      ...get(1), ...args(0, 1), ...call(2), ...get(1), ...call(3),
+    ], 1)],
+  },
+};
+
 const desktopMinWidth = 1024;
 const tabletMinWidth = 600;
 // All coordinates are CSS pixels. A frame is [mode, x, y, width, height].
@@ -144,6 +237,7 @@ const moduleSpecs = {
     imports: [["dialog", "bottom", 2, 5]],
     functions: [defineFunction("layout", 2, 5, [...args(0, 1), ...call(0)])],
   },
+  ...poolModuleSpecs,
   index: {
     imports: [
       ["entry", "start", 0, 0],
@@ -154,6 +248,8 @@ const moduleSpecs = {
       ["tablet", "layout", 2, 5],
       ["mobile", "layout", 2, 5],
       ["passthrough", "forward", 5, 5],
+      ["poolroute", "next", 1, 4],
+      ["poolpath", "hop", 2, 1],
     ],
     memoryFrom: "entry",
     functions: [
@@ -175,6 +271,8 @@ const moduleSpecs = {
         ]),
       ], 6),
       defineFunction("layout", 0, 5, [4, 8, 12, 16, 20].flatMap(address => [...constant(address), ...load32])),
+      defineFunction("nextPoolRoute", 1, 4, [...get(0), ...call(8)]),
+      defineFunction("poolHop", 2, 1, [...args(0, 1), ...call(9)]),
     ],
   },
 };
